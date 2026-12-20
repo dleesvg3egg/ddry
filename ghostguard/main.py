@@ -1,97 +1,673 @@
+import asyncio
+import os
+import time
+import html
+import logging
 
-import asyncio, os, time, html, logging
 import aiosqlite
+
+from aiohttp import web
 from dotenv import load_dotenv
-from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message, CallbackQuery, BusinessConnection, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
+from aiogram import Bot, Dispatcher
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    BusinessConnection,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    BotCommand
+)
 from aiogram.filters import CommandStart, Command
 from aiogram.client.default import DefaultBotProperties
+
 load_dotenv()
-dp=Dispatcher()
-DB=os.getenv('DB_PATH','ghostguard_v3.db')
 
-def keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='🔇 Муты',callback_data='mutes'),InlineKeyboardButton(text='📊 Статистика',callback_data='stats')],[InlineKeyboardButton(text='⚙️ Настройки',callback_data='settings'),InlineKeyboardButton(text='❔ Помощь',callback_data='help')]])
+TOKEN = os.getenv("BOT_TOKEN")
+DB = os.getenv("DB_PATH", "ghostguard_v3.db")
+PORT = int(os.getenv("PORT", "10000"))
 
-async def query(sql,args=(),read=False):
+dp = Dispatcher()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+
+# ==================== DATABASE ====================
+
+async def query(sql, args=(), read=False):
     async with aiosqlite.connect(DB) as db:
-        cur=await db.execute(sql,args)
-        result=await cur.fetchall() if read else None
+        cursor = await db.execute(sql, args)
+        result = await cursor.fetchall() if read else None
         await db.commit()
         return result
 
-async def init():
-    await query('CREATE TABLE IF NOT EXISTS connections (id TEXT PRIMARY KEY, enabled INTEGER, owner INTEGER NOT NULL)')
-    await query('CREATE TABLE IF NOT EXISTS mutes (connection TEXT, chat INTEGER, until REAL, PRIMARY KEY(connection,chat))')
-    await query('CREATE TABLE IF NOT EXISTS archive_chats (connection TEXT, chat INTEGER, PRIMARY KEY(connection,chat))')
-    await query('CREATE TABLE IF NOT EXISTS archive (connection TEXT, chat INTEGER, message INTEGER, body TEXT, sender TEXT, updated REAL, PRIMARY KEY(connection,chat,message))')
-    columns = {row[1] for row in await query('PRAGMA table_info(archive)', read=True)}
-    if 'username' not in columns:
-        await query('ALTER TABLE archive ADD COLUMN username TEXT')
-    if 'sent_at' not in columns:
-        await query('ALTER TABLE archive ADD COLUMN sent_at REAL')
-    await query('CREATE TABLE IF NOT EXISTS archive_settings (owner INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)')
-    await query('CREATE TABLE IF NOT EXISTS counters (owner INTEGER, name TEXT, n INTEGER, PRIMARY KEY(owner,name))')
 
-async def count(owner,name):
-    await query('INSERT INTO counters VALUES (?,?,1) ON CONFLICT(owner,name) DO UPDATE SET n=n+1',(owner,name))
+async def init_db():
+    await query("""
+        CREATE TABLE IF NOT EXISTS connections (
+            id TEXT PRIMARY KEY,
+            enabled INTEGER,
+            owner INTEGER NOT NULL
+        )
+    """)
+
+    await query("""
+        CREATE TABLE IF NOT EXISTS mutes (
+            connection TEXT,
+            chat INTEGER,
+            until REAL,
+            PRIMARY KEY(connection, chat)
+        )
+    """)
+
+    await query("""
+        CREATE TABLE IF NOT EXISTS counters (
+            owner INTEGER,
+            name TEXT,
+            n INTEGER,
+            PRIMARY KEY(owner, name)
+        )
+    """)
+
+    await query("""
+        CREATE TABLE IF NOT EXISTS archive (
+            connection TEXT,
+            chat INTEGER,
+            message INTEGER,
+            body TEXT,
+            sender TEXT,
+            updated REAL,
+            PRIMARY KEY(connection, chat, message)
+        )
+    """)
+
+    await query("""
+        CREATE TABLE IF NOT EXISTS archive_settings (
+            owner INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    logging.info("Database initialized")
+
+
+async def count(owner, name):
+    await query("""
+        INSERT INTO counters VALUES (?, ?, 1)
+        ON CONFLICT(owner, name)
+        DO UPDATE SET n = n + 1
+    """, (owner, name))
+
+
+# ==================== KEYBOARDS ====================
+
+def button(text, data):
+    return InlineKeyboardButton(
+        text=text,
+        callback_data=data
+    )
+
+
+def keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            button("🔇 Муты", "mutes"),
+            button("📊 Статистика", "stats")
+        ],
+        [
+            button("⚙️ Настройки", "settings"),
+            button("❔ Помощь", "help")
+        ]
+    ])
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [button("‹ Главное меню", "home")]
+    ])
+
+
+def settings_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [button("🗑 Очистить архив", "clear_archive")],
+        [button("‹ Главное меню", "home")]
+    ])
+
+
+def help_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            button("🔌 Подключение", "h_connect"),
+            button("📁 Архив", "h_archive")
+        ],
+        [
+            button("🔇 Муты", "h_mute"),
+            button("📎 Медиа", "h_media")
+        ],
+        [
+            button("⌨️ Команды", "h_commands"),
+            button("❓ Вопросы", "h_faq")
+        ],
+        [button("‹ Главное меню", "home")]
+    ])
+
+
+def back_help():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [button("‹ Помощь", "help")],
+        [button("Главное меню", "home")]
+    ])
+
+
+# ==================== MENU ====================
 
 async def menu(owner):
-    active=await query('SELECT COUNT(*) FROM connections WHERE enabled=1 AND owner=?',(owner,),True)
-    return '✦ <b>GHOSTGUARD</b>\n\nПерсональный помощник для переписок.\n\n'+('🟢 Подключён' if active[0][0] else '⚪ Не подключён')+'\n\nВыберите раздел.'
+    rows = await query(
+        """
+        SELECT COUNT(*) FROM connections
+        WHERE owner = ? AND enabled = 1
+        """,
+        (owner,),
+        True
+    )
+
+    status = (
+        "🟢 Подключён"
+        if rows[0][0]
+        else "⚪ Не подключён"
+    )
+
+    return (
+        "✦ <b>GHOSTGUARD</b>\n\n"
+        "Персональный помощник для переписок.\n\n"
+        f"Статус: {status}\n\n"
+        "Выберите раздел."
+    )
+
+
+HELP_TITLE = (
+    "❔ <b>Центр помощи</b>\n\n"
+    "Выберите интересующую тему."
+)
+
+HELP_PAGES = {
+    "h_connect": (
+        "🔌 <b>Подключение</b>\n\n"
+        "1. Откройте настройки Telegram.\n"
+        "2. Перейдите в Telegram Business.\n"
+        "3. Откройте раздел чат-ботов.\n"
+        "4. Добавьте GhostGuard.\n"
+        "5. Выберите разрешённые чаты."
+    ),
+
+    "h_archive": (
+        "📁 <b>Архив</b>\n\n"
+        "Автоматическое сохранение переписок "
+        "в этой версии отключено.\n\n"
+        "Старые записи можно удалить в настройках."
+    ),
+
+    "h_mute": (
+        "🔇 <b>Муты</b>\n\n"
+        "/mute — бессрочно\n"
+        "/mute 10m — 10 минут\n"
+        "/mute 2h — 2 часа\n"
+        "/mute 7d — 7 дней\n"
+        "/unmute — снять мут\n\n"
+        "Мут действует внутри GhostGuard, "
+        "а не в настройках уведомлений Telegram."
+    ),
+
+    "h_media": (
+        "📎 <b>Медиа</b>\n\n"
+        "Фотографии, видео и другие файлы "
+        "не сохраняются."
+    ),
+
+    "h_commands": (
+        "⌨️ <b>Команды</b>\n\n"
+        "<b>В боте:</b>\n"
+        "/start — главное меню\n"
+        "/help — помощь\n"
+        "/mutelist — список мутов\n\n"
+        "<b>В подключённом чате:</b>\n"
+        "/mute — локальный мут\n"
+        "/unmute — снять мут"
+    ),
+
+    "h_faq": (
+        "❓ <b>Частые вопросы</b>\n\n"
+        "Бот не подключается?\n"
+        "Проверьте разрешения Telegram Business.\n\n"
+        "Бот не отвечает?\n"
+        "Проверьте состояние сервиса на Render."
+    )
+}
+
+
+# ==================== COMMANDS ====================
 
 @dp.message(CommandStart())
-async def start(m:Message):
-    if m.chat.type != "private": return
-    await m.answer(await menu(m.from_user.id)+'\n\nДля подключения: Настройки Telegram → Business → Чат-боты. Затем выберите этого бота и разрешённые чаты.',reply_markup=keyboard())
+async def start(message: Message):
+    if message.chat.type != "private":
+        return
 
-HELP_TITLE = '❔ <b>Центр помощи</b>\n\nВыберите тему. В каждом разделе — короткая инструкция.'
-HELP_PAGES = {
-    'h_connect': '🔌 <b>Подключение</b>\n\n1. Откройте настройки Telegram Business.\n2. Выберите чат-ботов и добавьте GhostGuard.\n3. Выдайте нужные разрешения.',
-    'h_archive': '📁 <b>Архив</b>\n\n/archive_on — включить архивирование с согласия участников.\n/archive_off — отключить и удалить записи чата.\n\nСрок хранения бессрочный. Очистка доступна в настройках. Защищённые сообщения не сохраняются.',
-    'h_mute': '🔇 <b>Муты</b>\n\n/mute — бессрочно\n/mute 10m — 10 минут\n/mute 2h — 2 часа\n/mute 7d — 7 дней\n/unmute — снять мут\n\nВведите команду в подключённом чате.',
-    'h_media': '📎 <b>Медиа</b>\n\nОбычные медиа не сохраняются. Исчезающие и защищённые медиа недоступны для сохранения.',
-    'h_commands': '⌨️ <b>Команды</b>\n\n<b>В боте</b>\n/start — меню\n/help — помощь\n/mutelist — активные муты\n\n<b>В подключённом чате</b>\n/mute — заглушить\n/unmute — снять мут\n/archive_on — согласованный архив\n/archive_off — отключить архив',
-    'h_faq': '❓ <b>Частые вопросы</b>\n\nНет уведомлений? Проверьте подключение и разрешения.\n\nНет подсказок в обычном чате? Telegram показывает меню команд в чате с ботом, не в личной переписке.'
-}
-def help_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=a,callback_data=b) for a,b in row] for row in [[('🔌 Подключение','h_connect'),('📁 Архив','h_archive')],[('🔇 Муты','h_mute'),('📎 Медиа','h_media')],[('⌨️ Команды','h_commands'),('❓ Вопросы','h_faq')],[('‹ Главное меню','home')]]])
-def back_help():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='‹ Помощь',callback_data='help'),InlineKeyboardButton(text='Главное меню',callback_data='home')]])
+    await message.answer(
+        await menu(message.from_user.id),
+        reply_markup=keyboard()
+    )
 
-@dp.message(Command('help'))
-async def help_command(m:Message):
-    if m.chat.type=='private': await m.answer(HELP_TITLE,reply_markup=help_keyboard())
 
-@dp.message(Command('mutelist'))
-async def mute_list(m:Message):
-    if m.chat.type!='private': return
-    rows=await query('SELECT chat FROM mutes WHERE until>? AND connection IN (SELECT id FROM connections WHERE owner=? AND enabled=1)',(time.time(),m.from_user.id),True)
-    await m.answer('🔇 <b>Активные муты</b>\n\n'+('\n'.join(str(r[0]) for r in rows) or 'Нет активных мутов.'))
+@dp.message(Command("help"))
+async def help_command(message: Message):
+    if message.chat.type != "private":
+        return
 
-@dp.message(Command('mute','unmute','save','archive_on','archive_off'))
-async def command_hint(m:Message):
-    if m.chat.type=='private': await m.answer('Эта команда используется в подключённом чате. Подробнее в /help.')
+    await message.answer(
+        HELP_TITLE,
+        reply_markup=help_keyboard()
+    )
+
+
+async def get_mutes(owner):
+    return await query("""
+        SELECT chat, until FROM mutes
+        WHERE until > ?
+        AND connection IN (
+            SELECT id FROM connections
+            WHERE owner = ? AND enabled = 1
+        )
+    """, (time.time(), owner), True)
+
+
+def format_mutes(rows):
+    if not rows:
+        return "Нет активных мутов."
+
+    result = []
+
+    for chat, until in rows:
+        if until > 10**11:
+            duration = "Бессрочно"
+        else:
+            minutes = max(
+                1,
+                int((until - time.time()) / 60)
+            )
+            duration = f"{minutes} мин."
+
+        result.append(f"Чат {chat} — {duration}")
+
+    return "\n".join(result)
+
+
+@dp.message(Command("mutelist"))
+async def mute_list(message: Message):
+    if message.chat.type != "private":
+        return
+
+    rows = await get_mutes(message.from_user.id)
+
+    await message.answer(
+        "🔇 <b>Активные муты</b>\n\n"
+        + format_mutes(rows),
+        reply_markup=back_keyboard()
+    )
+
+
+@dp.message(Command("mute", "unmute"))
+async def command_hint(message: Message):
+    await message.answer(
+        "Эта команда используется "
+        "в подключённом Business-чате."
+    )
+
+
+# ==================== BUSINESS ====================
+
+@dp.business_connection()
+async def business_connection(
+    connection: BusinessConnection,
+    bot: Bot
+):
+    owner = connection.user.id
+
+    await query("""
+        INSERT INTO connections (id, enabled, owner)
+        VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            enabled = excluded.enabled,
+            owner = excluded.owner
+    """, (
+        connection.id,
+        int(connection.is_enabled),
+        owner
+    ))
+
+    status = (
+        "🟢 GhostGuard успешно подключён!"
+        if connection.is_enabled
+        else "⚪ GhostGuard отключён."
+    )
+
+    logging.info(
+        "Business connection updated: %s",
+        connection.id
+    )
+
+    try:
+        await bot.send_message(
+            connection.user_chat_id,
+            status,
+            reply_markup=keyboard()
+        )
+    except Exception:
+        logging.exception(
+            "Cannot send connection notification"
+        )
+
+
+def parse_duration(value):
+    if not value:
+        return 10**12
+
+    units = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400
+    }
+
+    try:
+        unit = value[-1].lower()
+        number = int(value[:-1])
+
+        if number <= 0 or unit not in units:
+            return None
+
+        return time.time() + number * units[unit]
+
+    except (ValueError, IndexError):
+        return None
+
+
+@dp.business_message()
+async def business_message(message: Message):
+    connection_id = message.business_connection_id
+
+    if not connection_id:
+        return
+
+    rows = await query("""
+        SELECT owner FROM connections
+        WHERE id = ? AND enabled = 1
+    """, (connection_id,), True)
+
+    if not rows:
+        return
+
+    owner = rows[0][0]
+    chat = message.chat.id
+    text = message.text or ""
+
+    # Команды доступны только владельцу подключения.
+    if message.from_user and message.from_user.id == owner:
+
+        parts = text.strip().split()
+        command = parts[0].lower() if parts else ""
+
+        if command == "/mute":
+            duration = parts[1] if len(parts) > 1 else ""
+            until = parse_duration(duration)
+
+            if until is None:
+                return
+
+            await query("""
+                INSERT INTO mutes VALUES (?, ?, ?)
+                ON CONFLICT(connection, chat)
+                DO UPDATE SET until = excluded.until
+            """, (connection_id, chat, until))
+
+            await count(owner, "Муты")
+            return
+
+        if command == "/unmute":
+            await query("""
+                DELETE FROM mutes
+                WHERE connection = ? AND chat = ?
+            """, (connection_id, chat))
+
+            return
+
+    muted = await query("""
+        SELECT until FROM mutes
+        WHERE connection = ? AND chat = ?
+        AND until > ?
+    """, (connection_id, chat, time.time()), True)
+
+    if muted:
+        return
+
+    await count(owner, "Сообщения")
+
+
+@dp.edited_business_message()
+async def edited_business_message(message: Message):
+    rows = await query("""
+        SELECT owner FROM connections
+        WHERE id = ? AND enabled = 1
+    """, (message.business_connection_id,), True)
+
+    if rows:
+        await count(rows[0][0], "Редактирования")
+
+
+# ==================== CALLBACKS ====================
 
 @dp.callback_query()
-async def callback(c:CallbackQuery):
-    if not c.message or c.message.chat.id != c.from_user.id: return await c.answer('Нет доступа',show_alert=True)
-    owner=c.from_user.id
-    await c.answer()
-    if c.data=='mutes':
-        rows=await query('SELECT chat,until FROM mutes WHERE until>? AND connection IN (SELECT id FROM connections WHERE owner=? AND enabled=1)',(time.time(),owner),True)
-        text='🔇 <b>Активные муты</b>\n\n'+('\n'.join(f'Чат {x[0]}' for x in rows) or 'Нет активных мутов.')
-    elif c.data=='stats':
-        rows=await query('SELECT name,n FROM counters WHERE owner=?',(owner,),True)
-        text='📊 <b>Статистика</b>\n\n'+('\n'.join(f'{html.escape(x[0])}: {x[1]}' for x in rows) or 'Пока нет событий.')
-    elif c.data=='archive_toggle':
-        await query('INSERT INTO archive_settings VALUES (?,0) ON CONFLICT(owner) DO UPDATE SET enabled=1-enabled',(owner,))
-        return await c.message.edit_text('Настройка архива изменена.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='‹ Настройки',callback_data='settings')]]))
-    elif c.data=='settings':
-        text='⚙️ <b>Настройки</b>\n\nДанные доступны только владельцу подключения. Управление подключением и разрешениями — в настройках Telegram Business.'
-    elif c.data=='help':
-        return await c.message.edit_text(HELP_TITLE,reply_markup=help_keyboard())
-    elif c.data in HELP_PAGES:
-        return await c.message.edit_text(HELP_PAGES[c.data],reply_markup=back_help())
-    elif c.data=='clear_archive':
-        return await c.message.edit_text('Удалить все сохранённые записи ваших подключений? Действие необратимо.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Удалить',callback_data='confirm_clear')],[InlineKeyboardButton(text='Отмена',callback_data='settings')]]))
+async def callback(call: CallbackQuery):
+
+    if (
+        not call.message
+        or call.message.chat.id != call.from_user.id
+    ):
+        await call.answer(
+            "Нет доступа",
+            show_alert=True
+        )
+        return
+
+    owner = call.from_user.id
+    data = call.data
+
+    await call.answer()
+
+    if data == "home":
+        await call.message.edit_text(
+            await menu(owner),
+            reply_markup=keyboard()
+        )
+
+    elif data == "mutes":
+        rows = await get_mutes(owner)
+
+        await call.message.edit_text(
+            "🔇 <b>Активные муты</b>\n\n"
+            + format_mutes(rows),
+            reply_markup=back_keyboard()
+        )
+
+    elif data == "stats":
+        rows = await query("""
+            SELECT name, n FROM counters
+            WHERE owner = ?
+        """, (owner,), True)
+
+        stats = "\n".join(
+            f"{html.escape(name)}: {number}"
+            for name, number in rows
+        )
+
+        await call.message.edit_text(
+            "📊 <b>Статистика</b>\n\n"
+            + (stats or "Пока нет событий."),
+            reply_markup=back_keyboard()
+        )
+
+    elif data == "settings":
+        await call.message.edit_text(
+            "⚙️ <b>Настройки</b>\n\n"
+            "Управление данными и подключением.\n\n"
+            "Разрешения изменяются в Telegram Business.",
+            reply_markup=settings_keyboard()
+        )
+
+    elif data == "help":
+        await call.message.edit_text(
+            HELP_TITLE,
+            reply_markup=help_keyboard()
+        )
+
+    elif data in HELP_PAGES:
+        await call.message.edit_text(
+            HELP_PAGES[data],
+            reply_markup=back_help()
+        )
+
+    elif data == "clear_archive":
+        await call.message.edit_text(
+            "⚠️ Удалить все сохранённые записи?\n\n"
+            "Это действие необратимо.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        button(
+                            "🗑 Удалить",
+                            "confirm_clear"
+                        )
+                    ],
+                    [
+                        button(
+                            "Отмена",
+                            "settings"
+                        )
+                    ]
+                ]
+            )
+        )
+
+    elif data == "confirm_clear":
+        await query("""
+            DELETE FROM archive
+            WHERE connection IN (
+                SELECT id FROM connections
+                WHERE owner = ?
+            )
+        """, (owner,))
+
+        await call.message.edit_text(
+            "✅ Архив успешно очищен.",
+            reply_markup=settings_keyboard()
+        )
+
+
+# ==================== RENDER SERVER ====================
+
+async def health(request):
+    return web.Response(
+        text="GhostGuard is running",
+        status=200
+    )
+
+
+async def start_server():
+    app = web.Application()
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+
+    await runner.setup()
+
+    site = web.TCPSite(
+        runner,
+        host="0.0.0.0",
+        port=PORT
+    )
+
+    await site.start()
+
+    logging.info("HTTP server started on port %s", PORT)
+
+    return runner
+
+
+# ==================== STARTUP ====================
+
+async def main():
+
+    if not TOKEN:
+        raise RuntimeError(
+            "BOT_TOKEN is missing. "
+            "Add it to Render Environment Variables."
+        )
+
+    await init_db()
+
+    bot = Bot(
+        token=TOKEN,
+        default=DefaultBotProperties(
+            parse_mode="HTML"
+        )
+    )
+
+    runner = None
+
+    try:
+        runner = await start_server()
+
+        await bot.delete_webhook(
+            drop_pending_updates=False
+        )
+
+        await bot.set_my_commands([
+            BotCommand(
+                command="start",
+                description="Главное меню"
+            ),
+            BotCommand(
+                command="help",
+                description="Помощь"
+            ),
+            BotCommand(
+                command="mutelist",
+                description="Активные муты"
+            )
+        ])
+
+        me = await bot.get_me()
+
+        logging.info(
+            "GHOSTGUARD STARTED: @%s",
+            me.username
+        )
+
+        await dp.start_polling(
+            bot,
+            allowed_updates=dp.resolve_used_update_types(),
+            close_bot_session=False
+        )
+
+    finally:
+        if runner:
+            await runner.cleanup()
+
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
