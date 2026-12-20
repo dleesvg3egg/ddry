@@ -95,7 +95,3 @@ async def callback(c:CallbackQuery):
         return await c.message.edit_text(HELP_PAGES[c.data],reply_markup=back_help())
     elif c.data=='clear_archive':
         return await c.message.edit_text('Удалить все сохранённые записи ваших подключений? Действие необратимо.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Удалить',callback_data='confirm_clear')],[InlineKeyboardButton(text='Отмена',callback_data='settings')]]))
-
-
-
-⋮⋮⋮⋮
