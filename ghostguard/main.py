@@ -102,7 +102,7 @@ async def count(owner, name):
     """, (owner, name))
 
 
-# ==================== BUSINESS MESSAGE DELETION ====================
+# ==================== DELETION ====================
 
 async def delete_business_message(bot, connection_id, message_id):
     try:
@@ -110,10 +110,14 @@ async def delete_business_message(bot, connection_id, message_id):
             business_connection_id=connection_id,
             message_ids=[message_id],
         )
+        logging.info(
+            "Deleted business message: chat_message_id=%s",
+            message_id,
+        )
         return True
     except Exception:
         logging.exception(
-            "Could not delete business message %s",
+            "Could not delete business message: message_id=%s",
             message_id,
         )
         return False
@@ -206,7 +210,7 @@ HELP_PAGES = {
         "2. Перейдите в Telegram Business.\n"
         "3. Откройте раздел чат-ботов.\n"
         "4. Добавьте GhostGuard.\n"
-        "5. Выберите разрешённые чаты и права бота."
+        "5. Разрешите нужные чаты и выдайте боту необходимые права."
     ),
     "h_archive": (
         "📁 <b>Архив</b>\n\n"
@@ -215,6 +219,7 @@ HELP_PAGES = {
     "h_mute": (
         "🔇 <b>Муты</b>\n\n"
         "/mute — бессрочно\n"
+        "/mute 30s — 30 секунд\n"
         "/mute 10m — 10 минут\n"
         "/mute 2h — 2 часа\n"
         "/mute 7d — 7 дней\n"
@@ -234,20 +239,96 @@ HELP_PAGES = {
         "/start — главное меню\n"
         "/help — помощь\n"
         "/mutelist — список мутов\n\n"
-        "<b>В подключённом чате:</b>\n"
+        "<b>В подключённом Business-чате:</b>\n"
         "/mute — включить мут\n"
+        "/mute 10m — мут на 10 минут\n"
         "/unmute — снять мут"
     ),
     "h_faq": (
         "❓ <b>Частые вопросы</b>\n\n"
-        "Бот не подключается? Проверьте разрешения "
-        "Telegram Business, включая право удалять сообщения.\n\n"
-        "Бот не отвечает? Проверьте состояние сервиса."
+        "Бот не удаляет сообщения? Проверьте подключение "
+        "нужного чата и право бота удалять сообщения.\n\n"
+        "Бот не отвечает? Проверьте логи сервиса."
     ),
 }
 
 
-# ==================== COMMANDS IN BOT CHAT ====================
+# ==================== MUTES ====================
+
+async def get_mutes(owner):
+    return await query("""
+        SELECT m.chat, m.until
+        FROM mutes AS m
+        JOIN connections AS c ON c.id = m.connection
+        WHERE m.until > ?
+          AND c.owner = ?
+          AND c.enabled = 1
+        ORDER BY m.until
+    """, (time.time(), owner), True)
+
+
+def format_remaining(until):
+    if until > 10**11:
+        return "бессрочно"
+
+    seconds = max(0, int(until - time.time()))
+
+    if seconds < 60:
+        return f"{seconds} сек."
+
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} мин."
+
+    hours = minutes // 60
+    if hours < 24:
+        remaining_minutes = minutes % 60
+        if remaining_minutes:
+            return f"{hours} ч. {remaining_minutes} мин."
+        return f"{hours} ч."
+
+    days = hours // 24
+    remaining_hours = hours % 24
+    if remaining_hours:
+        return f"{days} д. {remaining_hours} ч."
+    return f"{days} д."
+
+
+def format_mutes(rows):
+    if not rows:
+        return "Нет активных мутов."
+
+    return "\n".join(
+        f"Чат <code>{chat_id}</code> — {format_remaining(until)}"
+        for chat_id, until in rows
+    )
+
+
+def parse_duration(value):
+    # Команда без времени означает бессрочный мут.
+    if not value:
+        return 10**12
+
+    units = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+    }
+
+    try:
+        unit = value[-1].lower()
+        number = int(value[:-1])
+
+        if number <= 0 or unit not in units:
+            return None
+
+        return time.time() + number * units[unit]
+    except (ValueError, IndexError):
+        return None
+
+
+# ==================== PRIVATE BOT COMMANDS ====================
 
 @dp.message(CommandStart())
 async def start(message: Message):
@@ -271,35 +352,6 @@ async def help_command(message: Message):
     )
 
 
-async def get_mutes(owner):
-    return await query("""
-        SELECT chat, until FROM mutes
-        WHERE until > ?
-        AND connection IN (
-            SELECT id FROM connections
-            WHERE owner = ? AND enabled = 1
-        )
-    """, (time.time(), owner), True)
-
-
-def format_mutes(rows):
-    if not rows:
-        return "Нет активных мутов."
-
-    result = []
-
-    for chat_id, until in rows:
-        if until > 10**11:
-            duration = "Бессрочно"
-        else:
-            minutes = max(1, int((until - time.time()) / 60))
-            duration = f"{minutes} мин."
-
-        result.append(f"Чат {chat_id} — {duration}")
-
-    return "\n".join(result)
-
-
 @dp.message(Command("mutelist"))
 async def mute_list(message: Message):
     if message.chat.type != "private":
@@ -315,9 +367,11 @@ async def mute_list(message: Message):
 
 @dp.message(Command("mute", "unmute"))
 async def command_hint(message: Message):
-    await message.answer(
-        "Эта команда используется в подключённом Business-чате."
-    )
+    if message.chat.type == "private":
+        await message.answer(
+            "Команды /mute и /unmute используй "
+            "в подключённом Business-чате."
+        )
 
 
 # ==================== BUSINESS CONNECTION ====================
@@ -341,15 +395,16 @@ async def business_connection(
         owner,
     ))
 
+    logging.info(
+        "Business connection updated: enabled=%s owner=%s",
+        connection.is_enabled,
+        owner,
+    )
+
     status = (
         "🟢 GhostGuard успешно подключён!"
         if connection.is_enabled
         else "⚪ GhostGuard отключён."
-    )
-
-    logging.info(
-        "Business connection updated: %s",
-        connection.id,
     )
 
     try:
@@ -362,34 +417,136 @@ async def business_connection(
         logging.exception("Cannot send connection notification")
 
 
-def parse_duration(value):
-    # Без аргумента /mute означает бессрочный мут.
-    if not value:
-        return 10**12
-
-    units = {
-        "s": 1,
-        "m": 60,
-        "h": 3600,
-        "d": 86400,
-    }
-
-    try:
-        unit = value[-1].lower()
-        number = int(value[:-1])
-
-        if number <= 0 or unit not in units:
-            return None
-
-        return time.time() + number * units[unit]
-    except (ValueError, IndexError):
-        return None
-
-
 # ==================== BUSINESS MESSAGES ====================
 
 @dp.business_message()
 async def business_message(message: Message, bot: Bot):
+    connection_id = message.business_connection_id
+    sender_id = message.from_user.id if message.from_user else None
+
+    # Не записываем текст сообщения в логи.
+    logging.info(
+        "BUSINESS MESSAGE received: connection=%s chat=%s sender=%s",
+        connection_id,
+        message.chat.id,
+        sender_id,
+    )
+
+    if not connection_id:
+        logging.warning("Business message has no connection_id")
+        return
+
+    rows = await query("""
+        SELECT owner FROM connections
+        WHERE id = ? AND enabled = 1
+    """, (connection_id,), True)
+
+    if not rows:
+        logging.warning(
+            "Business connection not found or disabled: %s",
+            connection_id,
+        )
+        return
+
+    owner = rows[0][0]
+    chat_id = message.chat.id
+    text = (message.text or "").strip()
+    parts = text.split()
+
+    # Поддерживает команды и в виде /mute@ИмяБота.
+    command = parts[0].split("@")[0].lower() if parts else ""
+
+    logging.info(
+        "BUSINESS CHECK: owner=%s sender=%s chat=%s command=%s",
+        owner,
+        sender_id,
+        chat_id,
+        command or "(none)",
+    )
+
+    # /mute и /unmute обрабатываются только от владельца подключения.
+    if sender_id == owner and command == "/mute":
+        duration_text = parts[1] if len(parts) > 1 else ""
+        until = parse_duration(duration_text)
+
+        if until is None:
+            logging.warning("Invalid mute duration: %r", duration_text)
+            try:
+                await bot.send_message(
+                    owner,
+                    "Неверный формат времени. Примеры: "
+                    "/mute 30s, /mute 10m, /mute 2h, /mute 7d. "
+                    "Просто /mute — бессрочно.",
+                )
+            except Exception:
+                logging.exception("Could not send duration help to owner")
+            return
+
+        await query("""
+            INSERT INTO mutes (connection, chat, until)
+            VALUES (?, ?, ?)
+            ON CONFLICT(connection, chat)
+            DO UPDATE SET until = excluded.until
+        """, (connection_id, chat_id, until))
+
+        await count(owner, "Муты")
+
+        logging.info(
+            "MUTE SAVED: owner=%s chat=%s until=%s",
+            owner,
+            chat_id,
+            until,
+        )
+
+        # Сначала сохраняем мут, затем удаляем команду.
+        await delete_business_message(
+            bot,
+            connection_id,
+            message.message_id,
+        )
+        return
+
+    if sender_id == owner and command == "/unmute":
+        await query("""
+            DELETE FROM mutes
+            WHERE connection = ? AND chat = ?
+        """, (connection_id, chat_id))
+
+        logging.info(
+            "MUTE REMOVED: owner=%s chat=%s",
+            owner,
+            chat_id,
+        )
+
+        await delete_business_message(
+            bot,
+            connection_id,
+            message.message_id,
+        )
+        return
+
+    muted = await query("""
+        SELECT 1 FROM mutes
+        WHERE connection = ?
+          AND chat = ?
+          AND until > ?
+    """, (connection_id, chat_id, time.time()), True)
+
+    if muted:
+        # Удаляем сообщения собеседника, но оставляем сообщения владельца.
+        if sender_id != owner:
+            await delete_business_message(
+                bot,
+                connection_id,
+                message.message_id,
+            )
+        return
+
+    await count(owner, "Сообщения")
+
+
+@dp.edited_business_message()
+async def edited_business_message(message: Message, bot: Bot):
     connection_id = message.business_connection_id
 
     if not connection_id:
@@ -404,80 +561,24 @@ async def business_message(message: Message, bot: Bot):
         return
 
     owner = rows[0][0]
-    chat_id = message.chat.id
     sender_id = message.from_user.id if message.from_user else None
-
-    text = (message.text or "").strip()
-    parts = text.split()
-
-    # Поддерживает, например, /mute@ИмяБота 10m.
-    command = parts[0].split("@")[0].lower() if parts else ""
-
-    # Команды мута выполняются только владельцем подключения.
-    if sender_id == owner and command == "/mute":
-        duration = parts[1] if len(parts) > 1 else ""
-        until = parse_duration(duration)
-
-        if until is not None:
-            await query("""
-                INSERT INTO mutes (connection, chat, until)
-                VALUES (?, ?, ?)
-                ON CONFLICT(connection, chat)
-                DO UPDATE SET until = excluded.until
-            """, (connection_id, chat_id, until))
-
-            await count(owner, "Муты")
-
-        # Удаляем команду после обработки.
-        await delete_business_message(
-            bot,
-            connection_id,
-            message.message_id,
-        )
-        return
-
-    if sender_id == owner and command == "/unmute":
-        await query("""
-            DELETE FROM mutes
-            WHERE connection = ? AND chat = ?
-        """, (connection_id, chat_id))
-
-        # Удаляем команду после снятия мута.
-        await delete_business_message(
-            bot,
-            connection_id,
-            message.message_id,
-        )
-        return
 
     muted = await query("""
         SELECT 1 FROM mutes
-        WHERE connection = ? AND chat = ?
-        AND until > ?
-    """, (connection_id, chat_id, time.time()), True)
+        WHERE connection = ?
+          AND chat = ?
+          AND until > ?
+    """, (connection_id, message.chat.id, time.time()), True)
 
-    if muted:
-        # Сообщения собеседника удаляются; сообщения владельца остаются.
-        if sender_id != owner:
-            await delete_business_message(
-                bot,
-                connection_id,
-                message.message_id,
-            )
+    if muted and sender_id != owner:
+        await delete_business_message(
+            bot,
+            connection_id,
+            message.message_id,
+        )
         return
 
-    await count(owner, "Сообщения")
-
-
-@dp.edited_business_message()
-async def edited_business_message(message: Message):
-    rows = await query("""
-        SELECT owner FROM connections
-        WHERE id = ? AND enabled = 1
-    """, (message.business_connection_id,), True)
-
-    if rows:
-        await count(rows[0][0], "Редактирования")
+    await count(owner, "Редактирования")
 
 
 # ==================== CALLBACKS ====================
@@ -529,7 +630,7 @@ async def callback(call: CallbackQuery):
     elif data == "settings":
         await call.message.edit_text(
             "⚙️ <b>Настройки</b>\n\n"
-            "Разрешения подключения меняются в Telegram Business.",
+            "Права подключения меняются в Telegram Business.",
             reply_markup=settings_keyboard(),
         )
 
@@ -575,7 +676,10 @@ async def callback(call: CallbackQuery):
 # ==================== HTTP HEALTH CHECK ====================
 
 async def health(request):
-    return web.Response(text="GhostGuard is running", status=200)
+    return web.Response(
+        text="GhostGuard is running",
+        status=200,
+    )
 
 
 async def start_server():
